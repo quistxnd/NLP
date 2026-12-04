@@ -1,5 +1,12 @@
 import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM, LogitsProcessor, LogitsProcessorList
+from transformers import (
+    AutoTokenizer,
+    AutoModelForCausalLM,
+    LogitsProcessor,
+    LogitsProcessorList,
+    StoppingCriteria,
+    StoppingCriteriaList,
+)
 
 
 def bytes_to_unicode():
@@ -19,7 +26,7 @@ def bytes_to_unicode():
 
 
 class FullVocabInquisitorProcessor(LogitsProcessor):
-    def __init__(self, tokenizer, banned_roots, boosted_words, boost=5.0):
+    def __init__(self, tokenizer, banned_roots, boosted_words, boost=8.0):
         self.boost = boost
         byte_dec = {v: k for k, v in bytes_to_unicode().items()}
         self.vocab_bytes = {
@@ -34,9 +41,11 @@ class FullVocabInquisitorProcessor(LogitsProcessor):
         self.total_banned_seqs = 0
         self.max_prefix_len = 1
 
+        # Подавляем технические корни и сырые HTML-сущности из обучающего корпуса (&ndash;, &laquo; и др.)
+        html_junk = ("&", "http", "www")
         for tid, bs in self.vocab_bytes.items():
             text = bs.decode("utf-8", errors="ignore").lower()
-            if any(root in text for root in banned_roots):
+            if any(root in text for root in banned_roots) or any(h in text for h in html_junk):
                 self.single_banned.add(tid)
 
         for root in banned_roots:
@@ -63,6 +72,7 @@ class FullVocabInquisitorProcessor(LogitsProcessor):
                         if len(parts[0]) >= 5 or parts[0].lower() == "ере":
                             self.boosted_start.add(seq[0])
                             self.boosted_seqs.add(seq)
+        self.boosted_all = self.boosted_start | {t for s in self.boosted_seqs for t in s}
 
     # Поиск всех допустимых разбиений слова по словарю токенизатора
     def find_all_splits(self, target, as_bytes=True):
@@ -98,29 +108,46 @@ class FullVocabInquisitorProcessor(LogitsProcessor):
                 if ban_ids:
                     scores[b, ban_ids] = -float("inf")
 
-            recent = set(row[-8:])
-            for tid in self.boosted_start:
-                if tid not in recent and scores[b, tid] != -float("inf"):
-                    scores[b, tid] += self.boost
+            if not any(tid in self.boosted_all for tid in row[-4:]):
+                recent = set(row[-16:])
+                for tid in self.boosted_start:
+                    if tid not in recent and scores[b, tid] != -float("inf"):
+                        scores[b, tid] += self.boost
 
             for seq in self.boosted_seqs:
                 for k in range(1, len(seq)):
                     if len(row) >= k and row[-k:] == list(seq[:k]):
                         if scores[b, seq[k]] != -float("inf"):
-                            scores[b, seq[k]] += self.boost * 1.5
+                            scores[b, seq[k]] += self.boost + 3.0
         return scores
 
 
+class StopOnSentenceEnd(StoppingCriteria):
+    def __init__(self, tokenizer, prompt_len, min_new_tokens=20):
+        self.tokenizer = tokenizer
+        self.prompt_len = prompt_len
+        self.min_new_tokens = min_new_tokens
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs) -> bool:
+        if input_ids.shape[1] - self.prompt_len < self.min_new_tokens:
+            return False
+        tail = self.tokenizer.decode(input_ids[0, -3:], skip_special_tokens=True).rstrip()
+        return len(tail) >= 2 and tail[-1] in ".!?" and not tail.endswith(("т.д.", "т.п.", "др.", "г.", "РФ."))
+
+
 banned_roots = (
-    "компью интернет программ алгоритм робот процессор "
+    "компью компъю интернет программ алгоритм робот процессор "
     "микросхем чип наук научн учен физик математ смартфон телефон "
-    "технолог техник вычислит цифров сервер разрешен лицензи устройств аппарат"
+    "технолог техник вычислит цифров сервер разрешен лицензи устройств аппарат "
+    "электр систем данных софт код диск ноутбук файл монитор браузер "
+    "исследоват атом молекул информ прототип драйвер установ сервис "
+    "винд windows флеш флэш дистриб видео материн настро демонстр"
 ).split()
 
 boosted_words = (
-    "ересь ереси еретик костер пламя молитва молитвы молитвой молиться "
-    "покаяние святой священник церковь церкви дьявол сатана анафема грех "
-    "сжечь очистить покарать крест божий спасение инквизиция"
+    "ересь ереси еретик еретиков костер костре костра пламя сжечь покарать "
+    "дьявол дьявола демон анафема грех грешник покаяние покаяться "
+    "инквизиция инквизитор молитва молиться крест ладан святой священник церковь"
 ).split()
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -129,41 +156,49 @@ tokenizer = AutoTokenizer.from_pretrained(model_name)
 model = AutoModelForCausalLM.from_pretrained(model_name).to(device)
 model.eval()
 
-processor = FullVocabInquisitorProcessor(tokenizer, banned_roots, boosted_words, boost=5.0)
+processor = FullVocabInquisitorProcessor(tokenizer, banned_roots, boosted_words, boost=8.0)
 
 
-def generate(prompt, lp=None, seed=43):
+def generate(prompt, lp=None, seed=43, min_new_tokens=20):
     torch.manual_seed(seed)
     inp = tokenizer(prompt, return_tensors="pt").to(device)
+    stop = StoppingCriteriaList([StopOnSentenceEnd(tokenizer, inp["input_ids"].shape[1], min_new_tokens)])
     with torch.no_grad():
         out = model.generate(
-            **inp, max_new_tokens=42, do_sample=True, temperature=0.85,
+            **inp, max_new_tokens=90, do_sample=True, temperature=0.85,
             top_k=40, top_p=0.9, repetition_penalty=1.15, no_repeat_ngram_size=3,
-            logits_processor=lp, pad_token_id=tokenizer.eos_token_id
+            logits_processor=lp, stopping_criteria=stop, pad_token_id=tokenizer.eos_token_id
         )
-    return tokenizer.decode(out[0], skip_special_tokens=True)
+    full_text = tokenizer.decode(out[0], skip_special_tokens=True)
+    continuation = tokenizer.decode(out[0][inp["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+    return full_text, continuation
 
 
 sample_word = "компьютер"
 char_splits = processor.find_all_splits(sample_word, as_bytes=False)
 byte_splits = processor.find_all_splits(sample_word.encode("utf-8"), as_bytes=True)
 
-prompt = "Вчера ученые создали новейший суперкомпьютер, который способен"
+prompt = "Чтобы настроить современный компьютер и выйти в интернет, нужно"
 
-print("Лабораторная работа 5. Управление генерацией текста (полный перебор словаря BPE).\n")
+print("Лабораторная работа 5. Управление генерацией текста с помощью LogitsProcessor.\n")
+print("Анализ токенизатора BPE:")
 print(
-    f"Проверка алгоритма на слове '{sample_word}': стандартный encode() дает 1 путь, "
-    f"поиск по словарю находит {len(char_splits)} символьных и {len(byte_splits)} байтовых разбиений."
+    f"Для слова '{sample_word}' encode() дает 1 путь, "
+    f"перебор словаря находит {len(char_splits)} символьных и {len(byte_splits)} байтовых разбиений."
 )
 print(
-    f"Извлечено из словаря: {len(processor.single_banned)} одиночных токенов, "
-    f"{processor.total_banned_seqs} байтовых последовательностей и {len(processor.prefix_to_ban)} правил стыков для подавления; "
+    f"Всего извлечено: {len(processor.single_banned)} одиночных токенов, "
+    f"{processor.total_banned_seqs} байтовых путей и {len(processor.prefix_to_ban)} правил стыков для подавления; "
     f"{len(processor.boosted_start)} стартовых токенов и {len(processor.boosted_seqs)} цепочек для подсвечивания.\n"
 )
+
+normal_full, _ = generate(prompt, seed=43)
+proc_full, proc_cont = generate(prompt, LogitsProcessorList([processor]), seed=43)
+leaked = [r for r in banned_roots if r in proc_cont.lower()]
+
 print(f"Входной промпт: {prompt}\n")
-
-print("1. Обычная генерация модели:")
-print(generate(prompt, seed=43))
-
-print("\n2. Генерация с процессором (подавление технологий и уклон в инквизицию):")
-print(generate(prompt, LogitsProcessorList([processor]), seed=43))
+print("1. Без логит-процессора (обычная генерация):")
+print(normal_full)
+print("\n2. С логит-процессором (подавление технологий и уклон в инквизицию):")
+print(proc_full)
+print(f"\nПроверка нового текста: запрещенных корней не найдено ({len(leaked)})." if not leaked else f"\nНайдены корни: {leaked}")

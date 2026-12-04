@@ -1,3 +1,9 @@
+import os
+
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+os.environ["HF_HUB_VERBOSITY"] = "error"
+os.environ["TRANSFORMERS_VERBOSITY"] = "error"
+
 import torch
 from transformers import (
     AutoTokenizer,
@@ -7,6 +13,10 @@ from transformers import (
     StoppingCriteria,
     StoppingCriteriaList,
 )
+from transformers.utils import logging as hf_logging
+
+hf_logging.set_verbosity_error()
+hf_logging.disable_progress_bar()
 
 
 def bytes_to_unicode():
@@ -152,7 +162,7 @@ boosted_words = (
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 model_name = "ai-forever/rugpt3small_based_on_gpt2"
-tokenizer = AutoTokenizer.from_pretrained(model_name)
+tokenizer = AutoTokenizer.from_pretrained(model_name, clean_up_tokenization_spaces=False)
 model = AutoModelForCausalLM.from_pretrained(model_name).to(device)
 model.eval()
 

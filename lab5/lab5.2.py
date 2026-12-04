@@ -51,7 +51,7 @@ class FullVocabInquisitorProcessor(LogitsProcessor):
         self.total_banned_seqs = 0
         self.max_prefix_len = 1
 
-        # Подавляем технические корни и сырые HTML-сущности из обучающего корпуса (&ndash;, &laquo; и др.)
+     
         html_junk = ("&", "http", "www")
         for tid, bs in self.vocab_bytes.items():
             text = bs.decode("utf-8", errors="ignore").lower()

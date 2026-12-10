@@ -1,0 +1,41 @@
+services:
+  vllm:
+    build: .
+    gpus: all
+    shm_size: 1gb
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      HF_HUB_DISABLE_TELEMETRY: "1"
+    volumes:
+      - type: bind
+        source: "${LAB6_GGUF_PATH:-D:/Studying/Models/blobs/sha256-cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13}"
+        target: /models/Qwen3.5-9B-Q4_K_M.gguf
+        read_only: true
+        bind:
+          create_host_path: false
+      - hf-cache:/root/.cache/huggingface
+    command:
+      - /models/Qwen3.5-9B-Q4_K_M.gguf
+      - --hf-config-path
+      - /opt/lab6/qwen-text
+      - --tokenizer
+      - Qwen/Qwen3.5-9B
+      - --served-model-name
+      - qwen3.5-9b
+      - --max-model-len
+      - "8192"
+      - --max-num-seqs
+      - "1"
+      - --gpu-memory-utilization
+      - "${LAB6_GPU_MEMORY_UTILIZATION:-0.72}"
+      - --enforce-eager
+      - --reasoning-parser
+      - qwen3
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - qwen3_coder
+      - --default-chat-template-kwargs
+      - '{"enable_thinking":false}'
+volumes:
+  hf-cache:
